@@ -77,3 +77,7 @@ power1_average vs «Average Graphics Package Power»; gpu_busy_percent vs
 
 ELF 64-bit LSB pie executable, x86-64, dynamically linked.
 Размер ~72 KiB, max RSS ~2 МБ. Зависимости только libc/libm. Пересобирается из .ko.
+
+---
+
+**Technology for humanity, not war. ☮**
