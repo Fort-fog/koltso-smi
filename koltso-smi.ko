@@ -1,0 +1,414 @@
+# koltso-smi — AMD GPU monitor (written in KOLTSO, Native backend)
+# Reads amdgpu sysfs + hwmon. Read-only. No Python, no ROCm runtime dep.
+
+# ============ helpers ============
+
+fn is_ws(c: string) -> bool {
+    return c == " " || c == "\t" || c == "\n" || c == "\r"
+}
+
+fn has_sub(hay: string, needle: string) -> bool {
+    let hn = strlen(hay)
+    let nn = strlen(needle)
+    if nn == 0 { return true }
+    let i = 0
+    let found = false
+    while i + nn <= hn && !found {
+        let j = 0
+        let mt = true
+        while j < nn {
+            if hay[i + j] != needle[j] { mt = false }
+            j = j + 1
+        }
+        if mt { found = true }
+        i = i + 1
+    }
+    return found
+}
+
+fn first_token(s: string) -> string {
+    let n = strlen(s)
+    let i = 0
+    let skipping = true
+    while i < n && skipping {
+        if is_ws(s[i]) { i = i + 1 } else { skipping = false }
+    }
+    let start = i
+    let end = start
+    let scanning = true
+    while i < n && scanning {
+        if is_ws(s[i]) { scanning = false } else { i = i + 1; end = i }
+    }
+    let r = ""
+    let k = start
+    while k < end { r = r + s[k]; k = k + 1 }
+    return r
+}
+
+fn basename(p: string) -> string {
+    let n = strlen(p)
+    let i = n - 1
+    let start = n
+    while i >= 0 {
+        if p[i] == "/" { start = i + 1; i = -1 } else { i = i - 1 }
+    }
+    let r = ""
+    let k = start
+    while k < n { r = r + p[k]; k = k + 1 }
+    return r
+}
+
+struct F { ok: bool, v: float }
+
+fn num_of(s: string) -> F {
+    let n = strlen(s)
+    let i = 0
+    let started = false
+    while i < n && !started {
+        if is_ws(s[i]) { i = i + 1 } else { started = true }
+    }
+    let digits = ""
+    while i < n {
+        let c = s[i]
+        if (c >= "0" && c <= "9") || c == "." || c == "-" {
+            digits = digits + c
+            i = i + 1
+        } else { i = n }
+    }
+    if strlen(digits) == 0 { return F { ok: false, v: 0.0 } }
+    return F { ok: true, v: float_of_string(digits) }
+}
+
+fn read_num(path: string) -> F {
+    if !file_exists(path) { return F { ok: false, v: 0.0 } }
+    return num_of(read_file(path))
+}
+
+# amdgpu раскладывает sysfs по-разному между версиями ядра: часть файлов
+# (gpu_busy_percent, mem_info_*, pp_dpm_sclk) лежит в card/device/, другая —
+# в card/. Пробуем оба пути, возвращающий существующий (или первый, если
+# ничего нет — read_num сам обработает отсутствие файла).
+fn card_path(card: string, name: string) -> string {
+    let p1 = card + "/" + name
+    if file_exists(p1) { return p1 }
+    let p2 = card + "/device/" + name
+    if file_exists(p2) { return p2 }
+    return p1
+}
+
+fn pad(s: string, w: int) -> string {
+    let n = strlen(s)
+    let r = s
+    let i = 0
+    while i < w - n { r = r + " "; i = i + 1 }
+    return r
+}
+
+fn pad_r(s: string, w: int) -> string {
+    let n = strlen(s)
+    let r = ""
+    let i = 0
+    while i < w - n { r = r + " "; i = i + 1 }
+    return r + s
+}
+
+fn rep(c: string, n: int) -> string {
+    let s = ""
+    let i = 0
+    while i < n { s = s + c; i = i + 1 }
+    return s
+}
+
+fn bar(p: int, width: int) -> string {
+    let filled = idiv(p * width, 100)
+    if filled > width { filled = width }
+    if filled < 0 { filled = 0 }
+    let s = ""
+    let i = 0
+    while i < width {
+        if i < filled { s = s + "█" } else { s = s + "░" }
+        i = i + 1
+    }
+    return s
+}
+
+fn fmt1(x: float) -> string {
+    let r = round(x * 10.0)
+    let neg = false
+    if r < 0.0 { neg = true }
+    if neg { r = -r }
+    let ir = f2i(r)
+    let ip = idiv(ir, 10)
+    let fp = ir - ip * 10
+    let sign = ""
+    if neg { sign = "-" }
+    return sign + str(ip) + "." + str(fp)
+}
+
+# ============ GPU discovery ============
+
+fn vendor_is_amd(card: string) -> bool {
+    let vp = card + "/device/vendor"
+    if !file_exists(vp) { return false }
+    let v = read_file(vp)
+    return has_sub(v, "1002")
+}
+
+fn find_card(idx: int) -> string {
+    let i = 0
+    let count = 0
+    let result = ""
+    while i < 32 {
+        let card = "/sys/class/drm/card" + str(i)
+        if vendor_is_amd(card) {
+            if count == idx { result = card }
+            count = count + 1
+        }
+        i = i + 1
+    }
+    return result
+}
+
+# По умолчанию выбираем основную (дискретную) карту — с наибольшей VRAM,
+# чтобы на машине с iGPU + дискретной RX 7800 XT мониторилась именно она.
+# --card <n> перекрывает это и выбирает n-ю AMD-карту по порядку.
+fn find_main_card() -> string {
+    let i = 0
+    let best = ""
+    let best_vram = 0.0
+    let have = false
+    while i < 32 {
+        let card = "/sys/class/drm/card" + str(i)
+        if vendor_is_amd(card) {
+            let vt = read_num(card_path(card, "mem_info_vram_total"))
+            if vt.ok {
+                if !have || vt.v > best_vram {
+                    best_vram = vt.v
+                    have = true
+                    best = card
+                }
+            }
+        }
+        i = i + 1
+    }
+    if strlen(best) == 0 {
+        return find_card(0)
+    }
+    return best
+}
+
+fn find_hwmon(card: string) -> string {
+    let i = 0
+    while i < 16 {
+        let h = card + "/device/hwmon/hwmon" + str(i)
+        if file_exists(h + "/temp1_input") { return h }
+        i = i + 1
+    }
+    return ""
+}
+
+fn gpu_name(card: string) -> string {
+    let dp = card + "/device/device"
+    if file_exists(dp) {
+        let d = first_token(read_file(dp))
+        if has_sub(d, "747e") || has_sub(d, "747E") { return "Radeon RX 7800 XT" }
+    }
+    return "AMD GPU"
+}
+
+fn sclk_active(card: string) -> F {
+    let path = card_path(card, "pp_dpm_sclk")
+    if !file_exists(path) { return F { ok: false, v: 0.0 } }
+    let lines = read_lines(path)
+    let i = 0
+    let res = F { ok: false, v: 0.0 }
+    while i < len(lines) {
+        let line = lines[i]
+        if has_sub(line, "*") {
+            let n = strlen(line)
+            let j = 0
+            let colon = -1
+            while j < n {
+                if line[j] == ":" { colon = j }
+                j = j + 1
+            }
+            if colon >= 0 {
+                let sub = ""
+                let k = colon + 1
+                while k < n { sub = sub + line[k]; k = k + 1 }
+                let f = num_of(sub)
+                if f.ok { res = F { ok: true, v: f.v } }
+            }
+        }
+        i = i + 1
+    }
+    return res
+}
+
+# ============ main ============
+
+fn print_help() {
+    println("koltso-smi — AMD GPU monitor (KOLTSO / Native)")
+    println("")
+    println("Usage: koltso-smi [options]")
+    println("  (no args)     human-readable snapshot")
+    println("  --json        machine-readable JSON output")
+    println("  --card <n>    select the n-th AMD GPU (0-based; default: main GPU)")
+    println("  --watch       refresh every second (Ctrl+C to stop)")
+    println("  --help, -h    show this help")
+    println("")
+    println("Reads /sys/class/drm + hwmon. Read-only. No GPU writes.")
+}
+
+fn snapshot(card: string, hw: string, name: string, cb: string, json_mode: bool) -> int {
+    let busy_f = read_num(card_path(card, "gpu_busy_percent"))
+    let busy = 0
+    if busy_f.ok { busy = f2i(busy_f.v) }
+
+    let vt_f = read_num(card_path(card, "mem_info_vram_total"))
+    let vu_f = read_num(card_path(card, "mem_info_vram_used"))
+    let vt = 0.0
+    let vu = 0.0
+    let have_vram = false
+    if vt_f.ok && vu_f.ok && vt_f.v > 0.0 {
+        vt = vt_f.v
+        vu = vu_f.v
+        have_vram = true
+    }
+    let vpct = 0
+    if have_vram { vpct = f2i(round(vu / vt * 100.0)) }
+
+    let temp_f = F { ok: false, v: 0.0 }
+    let hot_f = F { ok: false, v: 0.0 }
+    let pow_f = F { ok: false, v: 0.0 }
+    let fan_f = F { ok: false, v: 0.0 }
+    if strlen(hw) > 0 {
+        temp_f = read_num(hw + "/temp1_input")
+        hot_f = read_num(hw + "/temp2_input")
+        pow_f = read_num(hw + "/power1_average")
+        fan_f = read_num(hw + "/fan1_input")
+    }
+    let sclk_f = sclk_active(card)
+    let mclk_f = read_num(hw + "/freq2_input")
+
+    if json_mode {
+        let s = "{"
+        s = s + "\"name\": \"" + name + "\","
+        s = s + "\"card\": \"" + cb + "\","
+        s = s + "\"gpu_busy_percent\": " + str(busy)
+        if have_vram {
+            s = s + ",\"vram_total_bytes\": " + str(f2i(vt))
+            s = s + ",\"vram_used_bytes\": " + str(f2i(vu))
+            s = s + ",\"vram_used_percent\": " + str(vpct)
+        } else {
+            s = s + ",\"vram_total_bytes\": null,\"vram_used_bytes\": null,\"vram_used_percent\": null"
+        }
+        s = s + ",\"temp_c\": "
+        if temp_f.ok { s = s + str(f2i(round(temp_f.v / 1000.0))) } else { s = s + "null" }
+        s = s + ",\"hotspot_c\": "
+        if hot_f.ok { s = s + str(f2i(round(hot_f.v / 1000.0))) } else { s = s + "null" }
+        s = s + ",\"power_w\": "
+        if pow_f.ok { s = s + fmt1(pow_f.v / 1000000.0) } else { s = s + "null" }
+        s = s + ",\"fan_rpm\": "
+        if fan_f.ok { s = s + str(f2i(fan_f.v)) } else { s = s + "null" }
+        s = s + ",\"gpu_clk_mhz\": "
+        if sclk_f.ok { s = s + str(f2i(sclk_f.v)) } else { s = s + "null" }
+        s = s + ",\"mem_clk_mhz\": "
+        if mclk_f.ok && mclk_f.v > 0.0 { s = s + str(f2i(mclk_f.v / 1000000.0)) } else { s = s + "null" }
+        s = s + "}"
+        println(s)
+        return 0
+    }
+
+    let top = rep("═", 56)
+    println(top)
+    println(" KOLTSO-SMI · FOX EDITION · AMD GPU monitor")
+    println(top)
+    println(" GPU      " + name + "  [" + cb + "]")
+    println("")
+    println(" GPU      " + bar(busy, 20) + " " + pad_r(str(busy), 3) + " %")
+    if have_vram {
+        println(" VRAM     " + bar(vpct, 20) + " " + pad_r(str(vpct), 3) + " %")
+    }
+    println("")
+    if have_vram {
+        println(" VRAM     " + fmt1(vu / 1073741824.0) + " / " + fmt1(vt / 1073741824.0) + " GiB   free " + fmt1((vt - vu) / 1073741824.0) + " GiB")
+    } else {
+        println(" VRAM     N/A")
+    }
+    if temp_f.ok {
+        if hot_f.ok {
+            println(" TEMP     " + str(f2i(round(temp_f.v / 1000.0))) + " °C    hotspot " + str(f2i(round(hot_f.v / 1000.0))) + " °C")
+        } else {
+            println(" TEMP     " + str(f2i(round(temp_f.v / 1000.0))) + " °C")
+        }
+    } else {
+        println(" TEMP     N/A")
+    }
+    if pow_f.ok { println(" POWER    " + fmt1(pow_f.v / 1000000.0) + " W") } else { println(" POWER    N/A") }
+    if fan_f.ok { println(" FAN      " + str(f2i(fan_f.v)) + " RPM") } else { println(" FAN      N/A") }
+    if sclk_f.ok { println(" GPU CLK  " + str(f2i(sclk_f.v)) + " MHz") } else { println(" GPU CLK  N/A") }
+    if mclk_f.ok && mclk_f.v > 0.0 { println(" MEM CLK  " + str(f2i(mclk_f.v / 1000000.0)) + " MHz") } else { println(" MEM CLK  N/A") }
+    println(top)
+    return 0
+}
+
+fn main() -> int {
+    let argv = args()
+    let argc = len(argv)
+    let json_mode = false
+    let help = false
+    let watch = false
+    let card_idx = 0
+    let card_explicit = false
+    let i = 1
+    while i < argc {
+        let a = argv[i]
+        if a == "--json" {
+            json_mode = true
+        } else {
+            if a == "--watch" || a == "-w" {
+                watch = true
+            } else {
+                if a == "--help" || a == "-h" {
+                    help = true
+                } else {
+                    if a == "--card" {
+                    if i + 1 < argc {
+                        let cn = argv[i + 1]
+                        if strlen(cn) > 0 && cn[0] >= "0" && cn[0] <= "9" {
+                            card_idx = int_of_string(cn)
+                            card_explicit = true
+                            i = i + 1
+                        }
+                    }
+                }
+            }
+        }
+        }
+        i = i + 1
+    }
+    if help { print_help(); return 0 }
+
+    let card = ""
+    if card_explicit {
+        card = find_card(card_idx)
+    } else {
+        card = find_main_card()
+    }
+    if strlen(card) == 0 {
+        eprint("koltso-smi: no AMD GPU found\n")
+        return 1
+    }
+    let hw = find_hwmon(card)
+    let name = gpu_name(card)
+    let cb = basename(card)
+
+    if watch {
+        while true {
+            snapshot(card, hw, name, cb, json_mode)
+            sleep_ms(1000)
+        }
+    }
+    return snapshot(card, hw, name, cb, json_mode)
+}
